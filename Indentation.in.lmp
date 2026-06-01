@@ -1,0 +1,110 @@
+#模型基本设置
+units       metal
+dimension   3
+boundary    p p p
+neighbor    3.0 bin
+neigh_modify  delay 1
+timestep    0.001
+shell mkdir results
+
+variable a index 20
+variable b index 20
+variable c index 20
+
+variable overlay_cutoff equal 0.5
+
+read_data stuct_file_name.lmp
+
+replicate ${a} ${b} ${c}
+
+#设置力场参数
+pair_style tersoff 
+pair_coeff * * SiC.tersoff C Si
+
+delete_atoms overlap ${overlay_cutoff} all all
+
+#温度初始化
+velocity            all create 300 8877423 dist gaussian
+#npt系综合下进行驰豫
+fix                 2 all npt temp 300 300 0.1 x 1 1 0.1 y 1 1 1 y 1 1 1 z 1 1 1
+thermo              1000
+thermo_style custom step pe lx ly lz press pxx pyy pzz temp
+thermo_modify  lost ignore
+dump                1 all atom 10000 ./results/npt.lammpstrj
+run                 50000
+unfix                2
+undump               1
+reset_timestep       0
+
+
+#########################固定恒温###################################
+change_box all z delta 0 50 boundary p p f
+region            fixed_layer block  INF INF INF INF INF 5 side in units box
+group             fixed_layer region fixed_layer
+
+region            thermo_layer block  INF INF INF INF 5 20 side in units box
+group             thermo_layer region thermo_layer
+
+group             newtonian_layer subtract all fixed_layer thermo_layer
+group             eg_layer union newtonian_layer thermo_layer
+compute	          newTemp thermo_layer temp
+
+fix		          nve all nve
+velocity        fixed_layer set 0.0 0.0 0.0
+fix		          fix fixed_layer setforce 0.0 0.0 0.0
+fix		          temp thermo_layer temp/rescale 1 300 300 0.05 1
+fix_modify	    temp temp newTemp
+
+######计算###############
+compute         3 all  ke/atom   
+compute         4 all  pe/atom 
+compute         5 eg_layer pe/atom
+compute         6 eg_layer ke/atom
+compute         7 eg_layer reduce sum c_5
+compute         8 eg_layer reduce sum c_6
+compute         9 thermo_layer pe/atom
+compute         10 thermo_layer ke/atom
+compute         11 thermo_layer reduce sum c_9
+compute         12 thermo_layer reduce sum c_10
+compute         13 newtonian_layer pe/atom
+compute         14 newtonian_layer ke/atom
+compute         15 newtonian_layer reduce sum c_13
+compute         16 newtonian_layer reduce sum c_14
+
+###################压痕过程变量定义###################
+
+variable        rad_tool equal 50               
+variable        lx_tool equal $(bound(newtonian_layer,xmin)+bound(newtonian_layer,xmax))/2        
+variable        ly_tool equal $(bound(newtonian_layer,ymin)+bound(newtonian_layer,ymax))/2        
+variable        lz_tool equal (bound(newtonian_layer,zmax)+${rad_tool}) #初始位置 
+
+variable        depth equal 20
+variable        speed equal 0.5
+variable        depth_load  equal  (${speed}*step*dt)           #加载深度
+variable        z_tool_load equal  (${lz_tool}-${speed}*step*dt)      #加载时虚拟压头不同时刻z方向位置
+variable        load_step  equal (${depth}/${speed}/dt)              #加载步数
+
+variable        depth_unload equal ${speed}*${load_step}*dt-${speed}*(step-${load_step})*dt   #卸载深度
+variable        z_tool_unload equal (${lz_tool}-v_depth_unload)                           #卸载时虚拟压头不同时刻z方向位置
+variable        unload_step  equal (${depth}/${speed}/dt)   
+
+#----------------------------------加载过程1------------------------------
+fix             4 all indent 10 sphere v_lx_tool v_ly_tool v_z_tool_load ${rad_tool} units box #加载命令
+###计算深度和力 
+variable        f_load equal f_4[3]*1.602
+fix             6 all  ave/time 10 50 500 v_depth_load  v_f_load c_7 c_8 c_11 c_12 c_15 c_16 file ./results/force_load1.dat                           
+dump            product all atom 5000 ./results/indentation.*.lammpstrj
+thermo_style custom step v_depth_load v_f_load temp
+thermo_modify  lost ignore
+run		${load_step}
+write_restart   ./results/load.restart
+
+#----------------------------------卸载过程1----------------------------------
+unfix           4
+unfix           6
+fix             4 all indent 10 sphere v_lx_tool v_ly_tool v_z_tool_unload ${rad_tool} units box  #保持命令
+variable        f_unload equal f_4[3]*1.602
+fix             6 all  ave/time 10 50 500 v_depth_unload  v_f_unload c_7 c_8 c_11 c_12 c_15 c_16 file ./results/force_unload1.dat
+thermo_modify  lost ignore
+run	   ${unload_step}
+write_restart   ./results/unload.restart
